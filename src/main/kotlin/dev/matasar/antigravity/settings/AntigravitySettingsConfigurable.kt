@@ -15,6 +15,7 @@ import com.intellij.ui.components.JBCheckBox
 import com.intellij.ui.components.JBLabel
 import com.intellij.util.ui.FormBuilder
 import com.intellij.util.ui.JBUI
+import dev.matasar.antigravity.action.AddSelectionToChatAction
 import dev.matasar.antigravity.action.StartSessionAction
 import dev.matasar.antigravity.terminal.TerminfoCompat
 import java.awt.BorderLayout
@@ -30,6 +31,7 @@ class AntigravitySettingsConfigurable : Configurable {
     private var fixCursorMovementBox: JBCheckBox? = null
     private var autoApproveBox: JBCheckBox? = null
     private var shortcutValueLabel: JBLabel? = null
+    private var addSelectionShortcutValueLabel: JBLabel? = null
     private var rootPanel: JPanel? = null
 
     override fun getDisplayName(): String = "Antigravity CLI Companion"
@@ -115,10 +117,13 @@ class AntigravitySettingsConfigurable : Configurable {
         // back from the in-dialog Keymap, where they may have rebound the action. The Keymap
         // configurable updates the live KeymapManager immediately on edit (Apply/Cancel just
         // commits or rolls back), so reading via KeymapUtil in reset() reflects current state.
-        val shortcutValue = JBLabel(currentShortcutText())
+        val shortcutValue = JBLabel(currentShortcutText(StartSessionAction.ACTION_ID))
         shortcutValueLabel = shortcutValue
 
-        val keymapLink = HyperlinkLabel("Configure shortcut in Keymap settings…")
+        val addSelectionShortcutValue = JBLabel(currentShortcutText(AddSelectionToChatAction.ACTION_ID))
+        addSelectionShortcutValueLabel = addSelectionShortcutValue
+
+        val keymapLink = HyperlinkLabel("Configure shortcuts in Keymap settings…")
         keymapLink.addHyperlinkListener(HyperlinkListener { event ->
             if (event.eventType != HyperlinkEvent.EventType.ACTIVATED) return@HyperlinkListener
             // When this configurable is shown inside the Settings dialog (the usual case), the
@@ -139,14 +144,14 @@ class AntigravitySettingsConfigurable : Configurable {
             }
             // Fallback: somehow invoked outside the Settings dialog. Open a fresh one.
             ShowSettingsUtil.getInstance().showSettingsDialog(null, KEYMAP_CONFIGURABLE_ID)
-            shortcutValueLabel?.text = currentShortcutText()
+            shortcutValueLabel?.text = currentShortcutText(StartSessionAction.ACTION_ID)
+            addSelectionShortcutValueLabel?.text = currentShortcutText(AddSelectionToChatAction.ACTION_ID)
         })
 
-        val shortcutHint = JBLabel(
-            "Tip: search for \"Open Antigravity CLI\" in the Keymap dialog."
-        ).apply {
-            foreground = JBUI.CurrentTheme.ContextHelp.FOREGROUND
-        }
+        val shortcutHint = wrappingHint(
+            "Tip: search for &ldquo;Open Antigravity CLI&rdquo; or &ldquo;Add Selection to Antigravity Chat&rdquo; " +
+                "in the Keymap dialog."
+        )
 
         val formBuilder = FormBuilder.createFormBuilder()
             .addLabeledComponent(JBLabel("Path to agy executable:"), field, 1, false)
@@ -178,7 +183,8 @@ class AntigravitySettingsConfigurable : Configurable {
             .addComponentToRightColumn(autoApproveHint)
 
         val form = formBuilder
-            .addLabeledComponent(JBLabel("Keyboard shortcut:"), shortcutValue, 1, false)
+            .addLabeledComponent(JBLabel("Open Antigravity CLI shortcut:"), shortcutValue, 1, false)
+            .addLabeledComponent(JBLabel("Add Selection to Chat shortcut:"), addSelectionShortcutValue, 1, false)
             .addComponentToRightColumn(keymapLink)
             .addComponentToRightColumn(shortcutHint)
             .addComponentFillVertically(JPanel(), 0)
@@ -223,7 +229,8 @@ class AntigravitySettingsConfigurable : Configurable {
         alwaysOpenNewTabBox?.isSelected = settings.alwaysOpenNewTab
         fixCursorMovementBox?.isSelected = settings.fixPromptCursorMovement
         autoApproveBox?.isSelected = settings.autoApproveTools
-        shortcutValueLabel?.text = currentShortcutText()
+        shortcutValueLabel?.text = currentShortcutText(StartSessionAction.ACTION_ID)
+        addSelectionShortcutValueLabel?.text = currentShortcutText(AddSelectionToChatAction.ACTION_ID)
     }
 
     override fun disposeUIResources() {
@@ -232,11 +239,12 @@ class AntigravitySettingsConfigurable : Configurable {
         fixCursorMovementBox = null
         autoApproveBox = null
         shortcutValueLabel = null
+        addSelectionShortcutValueLabel = null
         rootPanel = null
     }
 
-    private fun currentShortcutText(): String {
-        val text = KeymapUtil.getFirstKeyboardShortcutText(StartSessionAction.ACTION_ID)
+    private fun currentShortcutText(actionId: String): String {
+        val text = KeymapUtil.getFirstKeyboardShortcutText(actionId)
         return text.ifBlank { "Not set" }
     }
 

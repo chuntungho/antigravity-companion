@@ -36,7 +36,10 @@ When you click the **Open Antigravity CLI** toolbar button, `agy` launches in
 an IDE-embedded terminal already wired to the current project — no manual
 configuration steps. By default the button focuses the existing *Antigravity*
 terminal tab if one is open; toggle *Always open a new tab* in settings to
-spawn a fresh session on every click.
+spawn a fresh session on every click. Right-click in any editor and choose
+**Add Selection to Antigravity Chat** to insert an `@path#Lstart-end` reference
+(or `@path` when nothing is selected) directly into the `agy` prompt without
+submitting it.
 
 ## Requirements
 
@@ -88,11 +91,12 @@ Open **Settings → Tools → Antigravity CLI Companion**.
   governed by `agy`'s own `allowNonWorkspaceAccess` setting. Takes effect for
   the next session you open; terminal tabs already running keep the mode they
   started with. Leave it off unless you are watching the session.
-- **Keyboard shortcut** — no shortcut is bound by default (no chord is safe
-  across every bundled keymap). Click *Configure shortcut in Keymap settings…*
+- **Keyboard shortcuts** — no shortcuts are bound by default (no chord is safe
+  across every bundled keymap). Click *Configure shortcuts in Keymap settings…*
   in the panel, or open **Settings → Keymap** directly and search for
-  *Open Antigravity CLI*, to assign one. Multiple parallel `agy` sessions are
-  still supported regardless of how the action is triggered.
+  *Open Antigravity CLI* or *Add Selection to Antigravity Chat*, to assign them.
+  Multiple parallel `agy` sessions are still supported regardless of how the
+  action is triggered.
 
 No other configuration is required. The plugin manages
 `~/.gemini/config/mcp_config.json` on its own and cleans up after itself when
@@ -105,6 +109,12 @@ projects close.
    **Open Antigravity CLI** from *Find Action* (`⇧⌘A` / `Ctrl+Shift+A`).
 3. A terminal tab opens with `agy` running. Ask it about your code — when it
    needs context it will call the plugin's MCP tools transparently.
+4. To reference a specific file or selection in your prompt, highlight code (or
+   place the cursor in a file), right-click in the editor, and choose
+   **Add Selection to Antigravity Chat** (or invoke it via your Keymap shortcut).
+   The plugin focuses the *Antigravity* terminal tab (opening one if needed) and
+   inserts `@<path>#L<start>-<end> ` into the prompt box so you can type your
+   instruction immediately.
 
 A useful first prompt: *"What file am I looking at? Use ide\_get\_active\_editor."*
 
@@ -271,6 +281,7 @@ src/main/
 │   └── StdioBridge.java                          ← pure-Java stdio↔TCP relay
 └── kotlin/dev/matasar/antigravity/
     ├── action/StartSessionAction.kt              ← toolbar button
+    ├── action/AddSelectionToChatAction.kt        ← editor context-menu action
     ├── service/AntigravityCompanionService.kt    ← MCP server + tool impls
     ├── settings/AntigravitySettings.kt           ← persistent state
     ├── settings/AntigravitySettingsConfigurable.kt ← Settings panel

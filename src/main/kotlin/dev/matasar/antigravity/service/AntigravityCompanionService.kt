@@ -17,17 +17,22 @@ import com.intellij.openapi.editor.impl.DocumentMarkupModel
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.fileEditor.OpenFileDescriptor
+import com.intellij.openapi.ide.CopyPasteManager
 import com.intellij.openapi.options.ShowSettingsUtil
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Computable
+import com.intellij.openapi.util.text.StringUtil
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.wm.ToolWindowManager
+import com.intellij.terminal.ui.TerminalWidget
+import com.intellij.ui.content.Content
 import dev.matasar.antigravity.bridge.StdioBridge
 import org.jetbrains.plugins.terminal.TerminalTabState
 import org.jetbrains.plugins.terminal.TerminalToolWindowManager
 import dev.matasar.antigravity.settings.AntigravitySettings
 import dev.matasar.antigravity.terminal.TerminfoCompat
 import dev.matasar.antigravity.settings.AntigravitySettingsConfigurable
+import java.awt.datatransfer.StringSelection
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -136,16 +141,7 @@ class AntigravityCompanionService(private val project: Project) : Disposable {
         }
         lastSpawnTime = now
 
-        if (bridgeScript == null) {
-            val detail = initFailureReason
-                ?: "Setup did not complete when this project opened."
-            notify(
-                title = "Antigravity CLI Companion failed to initialise",
-                body = "$detail See idea.log and reopen the project to retry.",
-                type = NotificationType.ERROR,
-            )
-            return
-        }
+        if (!ensureBridgeReady()) return
 
         val agyPath = AntigravitySettings.getInstance().resolvedAgyPath()
         log.info("triggerNewTerminalSession: resolved agy path = '$agyPath'")
@@ -158,26 +154,11 @@ class AntigravityCompanionService(private val project: Project) : Disposable {
 
         ApplicationManager.getApplication().invokeLater {
             try {
-                if (reuseTab && focusExistingAntigravityTab()) {
+                if (reuseTab && focusExistingAntigravityTab() != null) {
                     log.info("Focused existing Antigravity terminal tab (project $projectHash)")
                     return@invokeLater
                 }
-                val tm = TerminalToolWindowManager.getInstance(project)
-                // Non-deprecated path: configure a TerminalTabState with the working dir, tab
-                // name, and the agy command, then hand it to the default terminal runner. We
-                // wrap the agy invocation in a login + interactive shell so PATH and other
-                // environment configured in the user's .zprofile/.zshrc/.bash_profile is loaded
-                // BEFORE agy starts — without this, GUI-launched IDEs on macOS inherit only
-                // launchd's sparse PATH, so tools like docker-compose / brew-installed binaries
-                // are invisible to agy and its child commands. `exec` replaces the shell with
-                // agy so there's no zombie shell process in the tree.
-                val tabState = TerminalTabState().apply {
-                    myTabName = ANTIGRAVITY_TAB_NAME
-                    myWorkingDirectory = project.basePath
-                    myShellCommand = buildAgyInvocation(agyPath)
-                }
-                tm.createNewSession(tm.terminalRunner, tabState)
-                log.info("Spawned agy terminal session for project $projectHash (binary: $agyPath)")
+                spawnAntigravityTab(agyPath)
             } catch (e: Exception) {
                 log.error("Failed to spawn agy terminal session", e)
                 notifySpawnFailure(e)
@@ -186,22 +167,147 @@ class AntigravityCompanionService(private val project: Project) : Disposable {
     }
 
     /**
-     * Activates the terminal tool window and selects the first tab named [ANTIGRAVITY_TAB_NAME].
+     * Focuses the active *Antigravity* terminal tab (spawning one if none is open) and inserts
+     * [text] into the running `agy` prompt without submitting it.
      *
-     * Returns true if such a tab exists and was focused; false otherwise (caller falls through to
+     * Uses the public [TerminalWidget] / [TerminalToolWindowManager.findWidgetByContent] API so
+     * it works across both the Classic and Reworked terminal engines (2023.2–2026.3+). If the
+     * terminal widget or its PTY connector is unavailable, copies [text] to the clipboard and
+     * surfaces a notification instead of failing silently.
+     */
+    fun sendTextToTerminal(text: String) {
+        if (!ensureBridgeReady()) return
+
+        ApplicationManager.getApplication().invokeLater {
+            try {
+                val content = focusExistingAntigravityTab() ?: run {
+                    val agyPath = AntigravitySettings.getInstance().resolvedAgyPath()
+                    if (agyPath.isBlank()) {
+                        notifyMissingAgy()
+                        return@invokeLater
+                    }
+                    spawnAntigravityTab(agyPath)
+                    findExistingAntigravityContent()
+                }
+                val widget: TerminalWidget? = content?.let {
+                    TerminalToolWindowManager.findWidgetByContent(it)
+                }
+                if (widget == null) {
+                    log.warn("sendTextToTerminal: could not resolve TerminalWidget for Antigravity tab")
+                    fallbackCopyToClipboard(text, "Could not access the Antigravity terminal tab.")
+                    return@invokeLater
+                }
+                widget.requestFocus()
+                // executeWithTtyConnector runs immediately if the PTY is already connected (an
+                // existing tab) or once connectToTty completes (a tab we just spawned). Dispatch
+                // the actual write onto the IO scope so PTY I/O never blocks the EDT.
+                widget.ttyConnectorAccessor.executeWithTtyConnector { connector ->
+                    scope.launch {
+                        try {
+                            if (!connector.isConnected) {
+                                fallbackCopyToClipboard(
+                                    text,
+                                    "The Antigravity terminal session is no longer connected.",
+                                )
+                                return@launch
+                            }
+                            connector.write(text)
+                            log.info("Sent selection reference to Antigravity terminal (project $projectHash)")
+                        } catch (e: Exception) {
+                            log.warn("Failed to write text to Antigravity terminal", e)
+                            fallbackCopyToClipboard(
+                                text,
+                                "${e.javaClass.simpleName}: ${e.message ?: "terminal write failed"}.",
+                            )
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                log.error("Failed to send text to Antigravity terminal", e)
+                fallbackCopyToClipboard(
+                    text,
+                    "${e.javaClass.simpleName}: ${e.message ?: "unexpected error"}.",
+                )
+            }
+        }
+    }
+
+    private fun ensureBridgeReady(): Boolean {
+        if (bridgeScript != null) return true
+        val detail = initFailureReason
+            ?: "Setup did not complete when this project opened."
+        notify(
+            title = "Antigravity CLI Companion failed to initialise",
+            body = "$detail See idea.log and reopen the project to retry.",
+            type = NotificationType.ERROR,
+        )
+        return false
+    }
+
+    /**
+     * Spawns a new *Antigravity* terminal tab. Must be called on the EDT.
+     */
+    private fun spawnAntigravityTab(agyPath: String) {
+        val tm = TerminalToolWindowManager.getInstance(project)
+        // Non-deprecated path: configure a TerminalTabState with the working dir, tab
+        // name, and the agy command, then hand it to the default terminal runner. We
+        // wrap the agy invocation in a login + interactive shell so PATH and other
+        // environment configured in the user's .zprofile/.zshrc/.bash_profile is loaded
+        // BEFORE agy starts — without this, GUI-launched IDEs on macOS inherit only
+        // launchd's sparse PATH, so tools like docker-compose / brew-installed binaries
+        // are invisible to agy and its child commands. `exec` replaces the shell with
+        // agy so there's no zombie shell process in the tree.
+        val tabState = TerminalTabState().apply {
+            myTabName = ANTIGRAVITY_TAB_NAME
+            myWorkingDirectory = project.basePath
+            myShellCommand = buildAgyInvocation(agyPath)
+        }
+        tm.createNewSession(tm.terminalRunner, tabState)
+        log.info("Spawned agy terminal session for project $projectHash (binary: $agyPath)")
+    }
+
+    /**
+     * Returns an existing terminal tab named [ANTIGRAVITY_TAB_NAME], preferring the currently
+     * selected tab if the user has multiple Antigravity sessions open.
+     */
+    private fun findExistingAntigravityContent(): Content? {
+        val toolWindow = ToolWindowManager.getInstance(project)
+            .getToolWindow(TERMINAL_TOOL_WINDOW_ID) ?: return null
+        val cm = toolWindow.contentManager
+        val selected = cm.selectedContent
+        if (selected != null && selected.displayName == ANTIGRAVITY_TAB_NAME) {
+            return selected
+        }
+        return cm.contents.firstOrNull { it.displayName == ANTIGRAVITY_TAB_NAME }
+    }
+
+    /**
+     * Activates the terminal tool window and selects an existing tab named [ANTIGRAVITY_TAB_NAME].
+     *
+     * Returns the focused [Content] if such a tab exists; null otherwise (caller falls through to
      * spawning a new session). Note: a tab whose `agy` process has already exited would normally
      * close itself (we `exec` into agy, so the terminal closes on agy exit), making the stale-tab
      * case rare enough not to inspect process state here.
      */
-    private fun focusExistingAntigravityTab(): Boolean {
+    private fun focusExistingAntigravityTab(): Content? {
         val toolWindow = ToolWindowManager.getInstance(project)
-            .getToolWindow(TERMINAL_TOOL_WINDOW_ID) ?: return false
-        val content = toolWindow.contentManager.contents.firstOrNull {
-            it.displayName == ANTIGRAVITY_TAB_NAME
-        } ?: return false
+            .getToolWindow(TERMINAL_TOOL_WINDOW_ID) ?: return null
+        val content = findExistingAntigravityContent() ?: return null
         toolWindow.activate(null, true)
         toolWindow.contentManager.setSelectedContent(content, true)
-        return true
+        return content
+    }
+
+    private fun fallbackCopyToClipboard(text: String, reason: String) {
+        ApplicationManager.getApplication().invokeLater {
+            CopyPasteManager.getInstance().setContents(StringSelection(text))
+            notify(
+                title = "Copied selection reference to clipboard",
+                body = "$reason Copied <code>${StringUtil.escapeXmlEntities(text.trim())}</code> " +
+                    "to the clipboard so you can paste it into agy.",
+                type = NotificationType.INFORMATION,
+            )
+        }
     }
 
     private fun buildAgyInvocation(agyPath: String): List<String> {
