@@ -12,6 +12,7 @@ import dev.matasar.antigravity.service.AntigravityCompanionService
 class AntigravityStartupActivity : StartupActivity.DumbAware {
     override fun runActivity(project: Project) {
         // Touching the service lazily instantiates it (and runs its init {} setup).
-        project.service<AntigravityCompanionService>()
+        val service = project.service<AntigravityCompanionService>()
+        service.checkCliOnStartup()
     }
 }

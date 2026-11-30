@@ -30,6 +30,7 @@ class AntigravitySettingsConfigurable : Configurable {
     private var alwaysOpenNewTabBox: JBCheckBox? = null
     private var fixCursorMovementBox: JBCheckBox? = null
     private var autoApproveBox: JBCheckBox? = null
+    private var promptInstallBox: JBCheckBox? = null
     private var shortcutValueLabel: JBLabel? = null
     private var addSelectionShortcutValueLabel: JBLabel? = null
     private var rootPanel: JPanel? = null
@@ -57,6 +58,9 @@ class AntigravitySettingsConfigurable : Configurable {
         val hint = if (detected != null) {
             "Leave blank to auto-detect. Currently resolved to: " +
                 "<code>${StringUtil.escapeXmlEntities(detected)}</code>"
+        } else if (AntigravitySettings.isWindows()) {
+            "Leave blank to auto-detect. Searched <code>%PATH%</code>, " +
+                "<code>%LOCALAPPDATA%\\agy\\bin</code>, <code>%USERPROFILE%\\.local\\bin</code> — none had agy."
         } else {
             "Leave blank to auto-detect. Searched <code>\$PATH</code>, <code>~/.local/bin</code>, " +
                 "<code>/opt/homebrew/bin</code>, <code>/usr/local/bin</code> — none had agy."
@@ -106,6 +110,18 @@ class AntigravitySettingsConfigurable : Configurable {
                 "governed by agy's own <code>allowNonWorkspaceAccess</code> setting. Takes " +
                 "effect for the next session you open &mdash; terminal tabs already running " +
                 "keep the mode they started with."
+        )
+
+        val promptInstallCheckBox = JBCheckBox("Prompt to install Antigravity CLI on project open").apply {
+            isSelected = settings.promptToInstallOnStartup
+            toolTipText = "Shows a one-time notification when a project opens and agy is not found."
+        }
+        promptInstallBox = promptInstallCheckBox
+
+        val promptInstallHint = wrappingHint(
+            "Shows a one-time notification on project open when <code>agy</code> is not installed, " +
+                "offering to run the official installer in an IDE terminal. Clicking the toolbar " +
+                "button still prompts whenever <code>agy</code> is missing."
         )
 
         // Read-only view of the current keymap binding. We deliberately don't ship a default
@@ -181,6 +197,8 @@ class AntigravitySettingsConfigurable : Configurable {
         formBuilder
             .addComponent(autoApproveCheckBox)
             .addComponentToRightColumn(autoApproveHint)
+            .addComponent(promptInstallCheckBox)
+            .addComponentToRightColumn(promptInstallHint)
 
         val form = formBuilder
             .addLabeledComponent(JBLabel("Open Antigravity CLI shortcut:"), shortcutValue, 1, false)
@@ -204,7 +222,9 @@ class AntigravitySettingsConfigurable : Configurable {
             (fixCursorMovementBox?.isSelected ?: true) != settings.fixPromptCursorMovement
         val autoApproveChanged =
             (autoApproveBox?.isSelected ?: false) != settings.autoApproveTools
-        return pathChanged || flagChanged || cursorFixChanged || autoApproveChanged
+        val promptInstallChanged =
+            (promptInstallBox?.isSelected ?: true) != settings.promptToInstallOnStartup
+        return pathChanged || flagChanged || cursorFixChanged || autoApproveChanged || promptInstallChanged
     }
 
     override fun apply() {
@@ -212,6 +232,7 @@ class AntigravitySettingsConfigurable : Configurable {
         settings.agyPath = pathField?.text ?: ""
         settings.alwaysOpenNewTab = alwaysOpenNewTabBox?.isSelected ?: false
         settings.autoApproveTools = autoApproveBox?.isSelected ?: false
+        settings.promptToInstallOnStartup = promptInstallBox?.isSelected ?: true
 
         val cursorFixWasOn = settings.fixPromptCursorMovement
         settings.fixPromptCursorMovement = fixCursorMovementBox?.isSelected ?: true
@@ -229,6 +250,7 @@ class AntigravitySettingsConfigurable : Configurable {
         alwaysOpenNewTabBox?.isSelected = settings.alwaysOpenNewTab
         fixCursorMovementBox?.isSelected = settings.fixPromptCursorMovement
         autoApproveBox?.isSelected = settings.autoApproveTools
+        promptInstallBox?.isSelected = settings.promptToInstallOnStartup
         shortcutValueLabel?.text = currentShortcutText(StartSessionAction.ACTION_ID)
         addSelectionShortcutValueLabel?.text = currentShortcutText(AddSelectionToChatAction.ACTION_ID)
     }
@@ -238,6 +260,7 @@ class AntigravitySettingsConfigurable : Configurable {
         alwaysOpenNewTabBox = null
         fixCursorMovementBox = null
         autoApproveBox = null
+        promptInstallBox = null
         shortcutValueLabel = null
         addSelectionShortcutValueLabel = null
         rootPanel = null

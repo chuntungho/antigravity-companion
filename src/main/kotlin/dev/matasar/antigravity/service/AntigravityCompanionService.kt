@@ -1,5 +1,6 @@
 package dev.matasar.antigravity.service
 
+import com.intellij.ide.BrowserUtil
 import com.intellij.notification.Notification
 import com.intellij.notification.NotificationAction
 import com.intellij.notification.NotificationGroupManager
@@ -66,6 +67,7 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.nio.file.attribute.PosixFilePermission
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 @Service(Service.Level.PROJECT)
 class AntigravityCompanionService(private val project: Project) : Disposable {
@@ -133,6 +135,24 @@ class AntigravityCompanionService(private val project: Project) : Disposable {
 
     // ---------------------------------------------------------------- Public API
 
+    /**
+     * Checks once per IDE session whether the `agy` CLI is available and, if not, shows an
+     * onboarding notification offering to install or configure it.
+     *
+     * Runs on a background thread during project startup. Permanently suppressed when the user
+     * clicks "Don't Ask Again" (or disables the setting), and suppressed for the remainder of the
+     * IDE session once shown so opening a second project does not re-prompt.
+     */
+    fun checkCliOnStartup() {
+        if (project.isDisposed) return
+        val settings = AntigravitySettings.getInstance()
+        if (!settings.promptToInstallOnStartup) return
+        if (settings.resolvedAgyPath().isNotBlank()) return
+        if (!startupInstallPromptShown.compareAndSet(false, true)) return
+        log.info("Antigravity CLI not found on project open; prompting user to install")
+        notifyMissingAgy(fromStartup = true)
+    }
+
     fun triggerNewTerminalSession() {
         val now = System.currentTimeMillis()
         if (now - lastSpawnTime < 1000) {
@@ -146,21 +166,52 @@ class AntigravityCompanionService(private val project: Project) : Disposable {
         val agyPath = AntigravitySettings.getInstance().resolvedAgyPath()
         log.info("triggerNewTerminalSession: resolved agy path = '$agyPath'")
         if (agyPath.isBlank()) {
-            notifyMissingAgy()
+            notifyMissingAgy(fromStartup = false)
             return
         }
 
         val reuseTab = !AntigravitySettings.getInstance().alwaysOpenNewTab
 
         ApplicationManager.getApplication().invokeLater {
+            if (project.isDisposed) return@invokeLater
             try {
-                if (reuseTab && focusExistingAntigravityTab() != null) {
+                if (reuseTab && focusExistingTerminalTab(ANTIGRAVITY_TAB_NAME) != null) {
                     log.info("Focused existing Antigravity terminal tab (project $projectHash)")
                     return@invokeLater
                 }
                 spawnAntigravityTab(agyPath)
             } catch (e: Exception) {
                 log.error("Failed to spawn agy terminal session", e)
+                notifySpawnFailure(e)
+            }
+        }
+    }
+
+    /**
+     * Opens an IDE-embedded terminal tab that runs the official Antigravity CLI installer for
+     * the current OS, keeping the tab open afterwards so the user can review the output.
+     */
+    fun launchInstallTerminal() {
+        ApplicationManager.getApplication().invokeLater {
+            if (project.isDisposed) return@invokeLater
+            try {
+                if (focusExistingTerminalTab(INSTALL_TAB_NAME) != null) {
+                    log.info("Focused existing Antigravity CLI installer terminal tab (project $projectHash)")
+                    return@invokeLater
+                }
+                val tm = TerminalToolWindowManager.getInstance(project)
+                val tabState = TerminalTabState().apply {
+                    myTabName = INSTALL_TAB_NAME
+                    myWorkingDirectory = project.basePath
+                    myShellCommand = buildInstallInvocation(
+                        windows = AntigravitySettings.isWindows(),
+                        shell = if (AntigravitySettings.isWindows()) "" else resolveLoginShell(),
+                    )
+                }
+                tm.createNewSession(tm.terminalRunner, tabState)
+                log.info("Spawned Antigravity CLI installer terminal for project $projectHash")
+            } catch (e: Exception) {
+                log.error("Failed to open Antigravity CLI installer terminal", e)
                 notifySpawnFailure(e)
             }
         }
@@ -179,15 +230,16 @@ class AntigravityCompanionService(private val project: Project) : Disposable {
         if (!ensureBridgeReady()) return
 
         ApplicationManager.getApplication().invokeLater {
+            if (project.isDisposed) return@invokeLater
             try {
-                val content = focusExistingAntigravityTab() ?: run {
+                val content = focusExistingTerminalTab(ANTIGRAVITY_TAB_NAME) ?: run {
                     val agyPath = AntigravitySettings.getInstance().resolvedAgyPath()
                     if (agyPath.isBlank()) {
-                        notifyMissingAgy()
+                        notifyMissingAgy(fromStartup = false)
                         return@invokeLater
                     }
                     spawnAntigravityTab(agyPath)
-                    findExistingAntigravityContent()
+                    findExistingTerminalContent(ANTIGRAVITY_TAB_NAME)
                 }
                 val widget: TerminalWidget? = content?.let {
                     TerminalToolWindowManager.findWidgetByContent(it)
@@ -267,32 +319,32 @@ class AntigravityCompanionService(private val project: Project) : Disposable {
     }
 
     /**
-     * Returns an existing terminal tab named [ANTIGRAVITY_TAB_NAME], preferring the currently
-     * selected tab if the user has multiple Antigravity sessions open.
+     * Returns an existing terminal tab named [tabName], preferring the currently selected tab if
+     * the user has multiple matching sessions open.
      */
-    private fun findExistingAntigravityContent(): Content? {
+    private fun findExistingTerminalContent(tabName: String): Content? {
         val toolWindow = ToolWindowManager.getInstance(project)
             .getToolWindow(TERMINAL_TOOL_WINDOW_ID) ?: return null
         val cm = toolWindow.contentManager
         val selected = cm.selectedContent
-        if (selected != null && selected.displayName == ANTIGRAVITY_TAB_NAME) {
+        if (selected != null && selected.displayName == tabName) {
             return selected
         }
-        return cm.contents.firstOrNull { it.displayName == ANTIGRAVITY_TAB_NAME }
+        return cm.contents.firstOrNull { it.displayName == tabName }
     }
 
     /**
-     * Activates the terminal tool window and selects an existing tab named [ANTIGRAVITY_TAB_NAME].
+     * Activates the terminal tool window and selects an existing tab named [tabName].
      *
      * Returns the focused [Content] if such a tab exists; null otherwise (caller falls through to
-     * spawning a new session). Note: a tab whose `agy` process has already exited would normally
-     * close itself (we `exec` into agy, so the terminal closes on agy exit), making the stale-tab
-     * case rare enough not to inspect process state here.
+     * spawning a new session). Note: for `agy` sessions, a tab whose process has already exited
+     * would normally close itself (we `exec` into agy, so the terminal closes on agy exit), making
+     * the stale-tab case rare enough not to inspect process state here.
      */
-    private fun focusExistingAntigravityTab(): Content? {
+    private fun focusExistingTerminalTab(tabName: String): Content? {
         val toolWindow = ToolWindowManager.getInstance(project)
             .getToolWindow(TERMINAL_TOOL_WINDOW_ID) ?: return null
-        val content = findExistingAntigravityContent() ?: return null
+        val content = findExistingTerminalContent(tabName) ?: return null
         toolWindow.activate(null, true)
         toolWindow.contentManager.setSelectedContent(content, true)
         return content
@@ -372,13 +424,6 @@ class AntigravityCompanionService(private val project: Project) : Disposable {
         return "/bin/sh"
     }
 
-    private fun supportsLoginInteractiveFlags(shellPath: String): Boolean =
-        when (java.io.File(shellPath).name.lowercase()) {
-            "bash", "zsh", "fish" -> true
-            // sh, dash, ash, ksh, mksh, busybox sh, etc. either ignore or reject -l/-i.
-            else -> false
-        }
-
     /** Single-quote a string for safe inclusion in a shell `-c` command. */
     private fun shellEscape(s: String): String =
         "'" + s.replace("'", "'\\''") + "'"
@@ -452,19 +497,57 @@ class AntigravityCompanionService(private val project: Project) : Disposable {
         type = NotificationType.WARNING,
     )
 
-    private fun notifyMissingAgy() = notify(
-        title = "agy executable not found",
-        body = "Set the path to the agy CLI in Settings → Tools → Antigravity CLI Companion.",
-        type = NotificationType.WARNING,
-    ) {
-        addAction(object : NotificationAction("Configure…") {
-            override fun actionPerformed(e: AnActionEvent, n: Notification) {
-                ShowSettingsUtil.getInstance().showSettingsDialog(
-                    project, AntigravitySettingsConfigurable::class.java,
-                )
-                n.expire()
+    private fun notifyMissingAgy(fromStartup: Boolean = false) {
+        // If the user triggered this from the toolbar before startup activity finished, avoid
+        // popping a second redundant prompt right after.
+        startupInstallPromptShown.set(true)
+
+        val configured = AntigravitySettings.getInstance().agyPath
+        val body = when {
+            fromStartup ->
+                "The Antigravity CLI (<code>agy</code>) was not found. Install it to launch " +
+                    "Antigravity sessions from this IDE, or configure an existing binary path."
+            configured.isNotBlank() ->
+                "Configured path <code>${StringUtil.escapeXmlEntities(configured)}</code> is not " +
+                    "executable and <code>agy</code> was not found on PATH. Install the " +
+                    "Antigravity CLI or update the path in Settings."
+            else ->
+                "The Antigravity CLI (<code>agy</code>) is required to run sessions from this " +
+                    "IDE. Install it now or configure an existing binary path."
+        }
+        notify(
+            title = "Antigravity CLI not installed",
+            body = body,
+            type = if (fromStartup) NotificationType.INFORMATION else NotificationType.WARNING,
+        ) {
+            addAction(object : NotificationAction("Install in Terminal") {
+                override fun actionPerformed(e: AnActionEvent, n: Notification) {
+                    n.expire()
+                    launchInstallTerminal()
+                }
+            })
+            addAction(object : NotificationAction("Install Guide") {
+                override fun actionPerformed(e: AnActionEvent, n: Notification) {
+                    BrowserUtil.browse(INSTALL_GUIDE_URL)
+                }
+            })
+            addAction(object : NotificationAction("Configure…") {
+                override fun actionPerformed(e: AnActionEvent, n: Notification) {
+                    ShowSettingsUtil.getInstance().showSettingsDialog(
+                        project, AntigravitySettingsConfigurable::class.java,
+                    )
+                    n.expire()
+                }
+            })
+            if (fromStartup) {
+                addAction(object : NotificationAction("Don't Ask Again") {
+                    override fun actionPerformed(e: AnActionEvent, n: Notification) {
+                        AntigravitySettings.getInstance().promptToInstallOnStartup = false
+                        n.expire()
+                    }
+                })
             }
-        })
+        }
     }
 
 
@@ -1320,8 +1403,99 @@ class AntigravityCompanionService(private val project: Project) : Disposable {
         private const val SKIP_PERMISSIONS_FLAG: String = "--dangerously-skip-permissions"
 
         private const val ANTIGRAVITY_TAB_NAME: String = "Antigravity"
+        private const val INSTALL_TAB_NAME: String = "Install Antigravity CLI"
         // ID of the bundled terminal tool window; stable across IDE versions.
         private const val TERMINAL_TOOL_WINDOW_ID: String = "Terminal"
+
+        internal const val INSTALL_GUIDE_URL: String = "https://antigravity.google/download"
+        internal const val INSTALL_SH_URL: String = "https://antigravity.google/cli/install.sh"
+        internal const val INSTALL_PS1_URL: String = "https://antigravity.google/cli/install.ps1"
+
+        // Process-wide flag so opening multiple projects in one IDE session only displays the
+        // missing-CLI startup prompt once.
+        private val startupInstallPromptShown = AtomicBoolean(false)
+
+        internal fun supportsLoginInteractiveFlags(shellPath: String): Boolean =
+            when (File(shellPath).name.lowercase(java.util.Locale.ROOT)) {
+                "bash", "zsh", "fish" -> true
+                // sh, dash, ash, ksh, mksh, busybox sh, etc. either ignore or reject -l/-i.
+                else -> false
+            }
+
+        /**
+         * Builds the shell command executed in the IDE terminal when the user clicks
+         * "Install in Terminal". Keeps the terminal open until the user presses Enter so they can
+         * read the installer output (or any error) before the tab closes.
+         */
+        internal fun buildInstallInvocation(windows: Boolean, shell: String): List<String> {
+            if (windows) {
+                // Single-quoted PowerShell script avoids Windows command-line double-quote
+                // escaping pitfalls when argv is joined by Pty4J / CreateProcess.
+                val psCommand =
+                    "Write-Host 'Installing Antigravity CLI from $INSTALL_PS1_URL ...'; " +
+                        "try { " +
+                        "irm '$INSTALL_PS1_URL' | iex; " +
+                        "Write-Host ''; " +
+                        "Write-Host 'Antigravity CLI installed. Click Open Antigravity CLI in the toolbar to start.' " +
+                        "} catch { " +
+                        "Write-Host ''; " +
+                        "Write-Host ('Antigravity CLI installation failed: ' + \$_.Exception.Message); " +
+                        "Write-Host 'See $INSTALL_GUIDE_URL' " +
+                        "}; " +
+                        "Read-Host 'Press Enter to close'"
+                return listOf(
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-ExecutionPolicy", "Bypass",
+                    "-Command", psCommand,
+                )
+            }
+
+            val shellName = File(shell).name.lowercase(java.util.Locale.ROOT)
+            val script = if (shellName == "fish") {
+                """
+                    echo 'Installing Antigravity CLI from $INSTALL_SH_URL ...'
+                    curl -fsSL '$INSTALL_SH_URL' | bash
+                    set -l ps ${'$'}pipestatus
+                    if test ${'$'}ps[1] -eq 0 -a ${'$'}ps[2] -eq 0
+                      echo ''
+                      echo 'Antigravity CLI installed. Click Open Antigravity CLI in the toolbar to start.'
+                    else
+                      echo ''
+                      echo 'Antigravity CLI installation failed. See $INSTALL_GUIDE_URL'
+                    end
+                    read -P 'Press Enter to close...'
+                """.trimIndent()
+            } else {
+                // Download to a temp file before running bash so curl failures aren't masked by
+                // bash exiting 0 on empty stdin — without relying on non-POSIX `set -o pipefail`
+                // (which dash / /bin/sh lacks).
+                """
+                    echo 'Installing Antigravity CLI from $INSTALL_SH_URL ...'
+                    tmp=${'$'}(mktemp) || tmp=''
+                    if [ -n "${'$'}tmp" ]; then
+                      trap 'rm -f "${'$'}tmp"' EXIT
+                      curl -fsSL '$INSTALL_SH_URL' -o "${'$'}tmp" && bash "${'$'}tmp"
+                      rc=${'$'}?
+                    else
+                      rc=1
+                    fi
+                    if [ ${'$'}rc -eq 0 ]; then
+                      printf '\nAntigravity CLI installed. Click Open Antigravity CLI in the toolbar to start.\n'
+                    else
+                      printf '\nAntigravity CLI installation failed. See $INSTALL_GUIDE_URL\n'
+                    fi
+                    printf 'Press Enter to close...'
+                    read -r _reply
+                """.trimIndent()
+            }
+
+            return if (supportsLoginInteractiveFlags(shell)) {
+                listOf(shell, "-l", "-i", "-c", script)
+            } else {
+                listOf(shell, "-c", script)
+            }
+        }
 
         /**
          * Sent as the `instructions` field on the MCP `initialize` response. Clients SHOULD

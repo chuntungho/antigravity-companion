@@ -48,7 +48,9 @@ submitting it.
   release).
 - The Antigravity CLI installed locally. The plugin will look for `agy` (or
   `agy.exe` on Windows) on `$PATH`, then in `~/.local/bin`, `/opt/homebrew/bin`,
-  and `/usr/local/bin`. You can override the location in the plugin settings.
+  and `/usr/local/bin` (or `%LOCALAPPDATA%\agy\bin` and `%USERPROFILE%\.local\bin`
+  on Windows). If it isn't installed yet, the plugin prompts you to install it in
+  an IDE terminal; you can also override the location in the plugin settings.
 - macOS, Linux, or Windows. The plugin's stdio bridge uses the IDE's bundled
   JBR (Java) — no external tools like `nc` are required.
 
@@ -91,6 +93,11 @@ Open **Settings → Tools → Antigravity CLI Companion**.
   governed by `agy`'s own `allowNonWorkspaceAccess` setting. Takes effect for
   the next session you open; terminal tabs already running keep the mode they
   started with. Leave it off unless you are watching the session.
+- **Prompt to install Antigravity CLI on project open** — on by default. Shows
+  a one-time notification when a project opens and `agy` cannot be found, with
+  actions to run the official installer in an IDE terminal, open the install
+  guide, configure a path, or dismiss permanently (*Don't Ask Again*). Clicking
+  the toolbar button still prompts whenever `agy` is missing.
 - **Keyboard shortcuts** — no shortcuts are bound by default (no chord is safe
   across every bundled keymap). Click *Configure shortcuts in Keymap settings…*
   in the panel, or open **Settings → Keymap** directly and search for
@@ -156,10 +163,11 @@ On project close it removes the config entry and deletes the bridge script.
 
 ## Troubleshooting
 
-**The "Open Antigravity CLI" button shows a notification "agy executable
-not found".**
-Open **Settings → Tools → Antigravity CLI Companion** and set the path explicitly,
-or install `agy` to one of the auto-detected locations.
+**The IDE shows a notification "Antigravity CLI not installed".**
+Click **Install in Terminal** to run the official installer inside an IDE
+terminal, **Install Guide** to view installation instructions in your browser,
+or **Configure…** (or open **Settings → Tools → Antigravity CLI Companion**) to
+point the plugin at an existing `agy` binary.
 
 **`agy` answers "I don't have visibility into your IDE".**
 The plugin probably isn't registered. Check:

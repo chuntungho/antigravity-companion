@@ -29,6 +29,11 @@ class AntigravitySettings : PersistentStateComponent<AntigravitySettings.State> 
         // `request-review` tool-permission mode, which is what produces the prompts. Off by
         // default and deliberately so: this hands agy unattended execution in the workspace.
         var autoApproveTools: Boolean = false,
+        // When true (default), the plugin shows a one-time notification on project open if the
+        // `agy` CLI cannot be found, offering to install it. Clicking "Don't Ask Again" on that
+        // notification sets this to false. Clicking the toolbar button always prompts when `agy`
+        // is missing regardless of this setting.
+        var promptToInstallOnStartup: Boolean = true,
     )
 
     private var state = State()
@@ -55,14 +60,18 @@ class AntigravitySettings : PersistentStateComponent<AntigravitySettings.State> 
         get() = state.autoApproveTools
         set(value) { state.autoApproveTools = value }
 
+    var promptToInstallOnStartup: Boolean
+        get() = state.promptToInstallOnStartup
+        set(value) { state.promptToInstallOnStartup = value }
+
     /**
      * Returns the path that should actually be executed: the user-configured value if it
-     * points at an executable, otherwise a best-effort PATH/common-location lookup. Empty
+     * points at an executable file, otherwise a best-effort PATH/common-location lookup. Empty
      * string means we could not find `agy` anywhere.
      */
     fun resolvedAgyPath(): String {
         val configured = state.agyPath
-        if (configured.isNotBlank() && File(configured).canExecute()) return configured
+        if (configured.isNotBlank() && isExecutableFile(configured)) return configured
         return findAgyOnPath() ?: ""
     }
 
@@ -71,20 +80,51 @@ class AntigravitySettings : PersistentStateComponent<AntigravitySettings.State> 
             ApplicationManager.getApplication().getService(AntigravitySettings::class.java)
 
         fun findAgyOnPath(): String? {
-            val binary = agyBinaryName()
-            val candidates = LinkedHashSet<String>()
-            System.getenv("PATH")?.split(File.pathSeparator)?.forEach { dir ->
-                if (dir.isNotBlank()) candidates.add(File(dir, binary).absolutePath)
-            }
-            val home = System.getProperty("user.home")
-            candidates += "$home/.local/bin/$binary"
-            candidates += "/opt/homebrew/bin/$binary"
-            candidates += "/usr/local/bin/$binary"
-            return candidates.firstOrNull { File(it).canExecute() }
+            val candidates = agyPathCandidates(
+                pathEnv = System.getenv("PATH"),
+                userHome = System.getProperty("user.home"),
+                localAppData = System.getenv("LOCALAPPDATA"),
+                windows = isWindows(),
+            )
+            return candidates.firstOrNull { isExecutableFile(it) }
         }
 
-        private fun agyBinaryName(): String =
-            if (isWindows()) "agy.exe" else "agy"
+        internal fun agyPathCandidates(
+            pathEnv: String?,
+            userHome: String?,
+            localAppData: String?,
+            windows: Boolean,
+        ): List<String> {
+            val binary = if (windows) "agy.exe" else "agy"
+            val candidates = LinkedHashSet<String>()
+            pathEnv?.split(File.pathSeparator)?.forEach { dir ->
+                if (dir.isNotBlank()) candidates.add(File(dir, binary).absolutePath)
+            }
+            if (windows) {
+                // Default install directory for the official install.ps1 / install.cmd scripts.
+                // Checked explicitly so a fresh install is detected immediately without an IDE
+                // restart (the IDE's inherited PATH stays frozen until restart).
+                if (!localAppData.isNullOrBlank()) {
+                    candidates += File(localAppData, "agy/bin/$binary").absolutePath
+                }
+                if (!userHome.isNullOrBlank()) {
+                    candidates += File(userHome, "AppData/Local/agy/bin/$binary").absolutePath
+                    candidates += File(userHome, ".local/bin/$binary").absolutePath
+                }
+            } else {
+                if (!userHome.isNullOrBlank()) {
+                    candidates += "$userHome/.local/bin/$binary"
+                }
+                candidates += "/opt/homebrew/bin/$binary"
+                candidates += "/usr/local/bin/$binary"
+            }
+            return candidates.toList()
+        }
+
+        private fun isExecutableFile(path: String): Boolean {
+            val file = File(path)
+            return file.isFile && file.canExecute()
+        }
 
         fun isWindows(): Boolean =
             System.getProperty("os.name")?.startsWith("Windows", ignoreCase = true) == true
